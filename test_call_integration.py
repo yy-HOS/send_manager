@@ -384,6 +384,19 @@ class QtCallIntegrationTests(TLSFixture, unittest.TestCase):
             self.assertEqual(self.receiver.popup.location.text(), "1-CARM")
             beep.assert_called_once_with()
 
+    def test_muted_call_can_be_hidden_and_reopened_without_acknowledgement(self):
+        self.receiver.mute.setChecked(True)
+        with patch.object(QApplication, "beep") as beep:
+            self.click(self.sender.buttons[LOCATIONS[0]])
+            self.qt_wait(self.receiver.popup.isVisible, "Muted call did not display")
+            self.receiver.popup.close()
+            self.assertFalse(self.receiver.popup.isVisible())
+            self.assertEqual(self.store.calls()[0]["status"], "pending")
+            self.click(self.receiver.reopen)
+            self.assertTrue(self.receiver.popup.isVisible())
+            self.assertEqual(self.receiver.popup.location.text(), "1-CARM")
+            beep.assert_not_called()
+
     def test_committed_create_with_lost_response_retries_same_id(self):
         original = httpx.AsyncClient.post
         request_ids = []

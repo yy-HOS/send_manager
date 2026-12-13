@@ -84,7 +84,7 @@ def save_device_hash(path, device, token):
         file.write("\n")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     generate = commands.add_parser("generate-local")
@@ -95,7 +95,7 @@ def main():
     record = commands.add_parser("record-hash")
     record.add_argument("device")
     record.add_argument("hash_file", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.command == "generate-local":
             token = secrets.token_urlsafe(32)
