@@ -13,7 +13,10 @@
 
 ## 현재 상태
 
-- 다음 세션: S02 통신 및 호출 저장 MVP. 새 Orca Codex 채팅에서 사용자 시작 확인 대기.
+- 진행 중: S02 통신 및 호출 저장 MVP. 사용자가 이 세션의 시작을 직접 확인했고 SQLite 호출 저장소를 구현했다. 다음 작업은 HTTPS/WSS API, 장치 인증 및 두 앱 연동이다.
+- S02 착수 기록: FR-04~06·19의 저장 계층을 `call_store.py`에 추가했다. `test_call_store.py`에서 호출 10건 경합 시 한 건 생성, 네 장소 독립 저장과 재개방, 요청 ID 통합·충돌, 취소 권한·재시도, 확인과 취소의 경합을 검증했다. Python 3.12.10 가상환경의 `python -B -m unittest -v test_call_store` 4건 통과. API 인증과 인증서, 팝업·알림음, 두 앱 흐름은 연동 후 검증한다.
+- S02 문서 조회: Python sqlite3 / 3.12.10 / [트랜잭션 제어](https://docs.python.org/3.12/library/sqlite3.html#transaction-control-via-the-isolation-level-attribute) / 명시적 쓰기 트랜잭션. SQLite / 3.49.1 / [트랜잭션](https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions), [부분 고유 인덱스](https://www.sqlite.org/partialindex.html#unique_partial_indexes), [외래 키](https://www.sqlite.org/foreignkeys.html#fk_enable), [WAL](https://www.sqlite.org/wal.html#the_wal_reset_bug) / 쓰기 잠금, 장소별 중복 제약, 연결별 외래 키, WAL 결함과 수정 버전. Context7 미연결로 공식 문서를 조회했다.
+- S02 로컬 가정: 한 Receiver 프로세스만 DB 파일을 열고 프로세스 내부 SQLite 연결을 직렬화한다. 배포 환경의 SQLite는 WAL 결함 수정 버전으로 검증한다. 메모 전송·저장 승인 및 병원 운영 설정 상태는 아래 기록을 따른다.
 - 완료 세션: S00 로컬 착수 준비, S01 화면 프로토타입. 사용자가 S01 화면과 선택 메모 기능을 승인했다.
 - 마지막 작업 커밋: `git log -1 --oneline -- dev-sessions.md`로 확인.
 - 변경 파일·결정·가정: FR-01~04·11 화면 흐름을 `prototype.py`에 구현하고 `requirements.txt`에 PySide6 6.12.1을 고정했다. Python 3.12.10 가상환경에서 두 화면이 메모리 내 모의 호출을 공유한다. 주 모니터 우측 하단 팝업과 Windows 기본 알림음 1회는 시연용이다.
