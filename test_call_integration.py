@@ -1,10 +1,12 @@
-"""Loopback HTTPS/WSS and Windows Qt integration checks for S02."""
+"""Loopback HTTPS/WSS and Windows Qt integration checks."""
 
+import asyncio
 import hashlib
 import json
 import secrets
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -72,8 +74,8 @@ class TLSFixture:
         }
         self.service = CallService(self.store, device_hashes)
 
-    def wait_for(self, predicate, message, tick=time.sleep):
-        deadline = time.monotonic() + 6
+    def wait_for(self, predicate, message, tick=time.sleep, timeout=6):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if predicate():
                 return
@@ -289,8 +291,7 @@ class QtCallIntegrationTests(TLSFixture, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        from clinic_call import ReceiverWindow, SenderWindow
-        from sender_client import SenderClient
+        from clinic_call import ReceiverWindow
 
         self.receiver = ReceiverWindow(
             self.service, "127.0.0.1", 0, str(self.cert), str(self.key)
@@ -302,19 +303,30 @@ class QtCallIntegrationTests(TLSFixture, unittest.TestCase):
             lambda: self.receiver.server is not None and self.receiver.server.started,
             "Receiver window failed to start TLS service",
         )
-        port = self.receiver.server.servers[0].sockets[0].getsockname()[1]
-        self.sender = SenderWindow(SenderClient(f"https://127.0.0.1:{port}", self.cert, self.owner_token))
-        self.addCleanup(self.sender.close)
-        self.sender.show()
-        self.sender.start()
+        self.port = self.receiver.server.servers[0].sockets[0].getsockname()[1]
+        self.pending_path = self.store_path.with_name("sender.db")
+        self.sender = self.make_sender()
         self.qt_wait(lambda: self.sender.buttons[LOCATIONS[0]].isEnabled(), "Sender did not connect")
 
-    def qt_wait(self, predicate, message):
+    def make_sender(self):
+        from clinic_call import SenderWindow
+        from sender_client import SenderClient
+
+        sender = SenderWindow(SenderClient(
+            f"https://127.0.0.1:{self.port}", self.cert, self.owner_token,
+            pending_path=self.pending_path,
+        ))
+        self.addCleanup(sender.close)
+        sender.show()
+        sender.start()
+        return sender
+
+    def qt_wait(self, predicate, message, timeout=6):
         def dispatch(seconds):
             self.qt.processEvents()
             time.sleep(seconds)
 
-        self.wait_for(predicate, message, tick=dispatch)
+        self.wait_for(predicate, message, tick=dispatch, timeout=timeout)
 
     @staticmethod
     def click(button):
@@ -371,6 +383,164 @@ class QtCallIntegrationTests(TLSFixture, unittest.TestCase):
             self.assertEqual(len(self.store.calls()), 1)
             self.assertEqual(self.receiver.popup.location.text(), "1-CARM")
             beep.assert_called_once_with()
+
+    def test_committed_create_with_lost_response_retries_same_id(self):
+        original = httpx.AsyncClient.post
+        request_ids = []
+
+        async def drop_first_response(client, path, *, json):
+            request_ids.append(json["request_id"])
+            result = await original(client, path, json=json)
+            if len(request_ids) == 1:
+                raise httpx.ReadError("committed response lost")
+            return result
+
+        with patch.object(httpx.AsyncClient, "post", drop_first_response):
+            self.click(self.sender.buttons[LOCATIONS[0]])
+            self.qt_wait(lambda: not self.sender.requests, "Same-ID retry did not resolve")
+        self.assertEqual(len(request_ids), 2)
+        self.assertEqual(request_ids[0], request_ids[1])
+        self.assertEqual(len(self.store.calls()), 1)
+        self.assertEqual(self.sender.client.pending.entries, {})
+
+    def test_lost_response_recovers_after_sender_restart_with_lookup_only(self):
+        original_post = httpx.AsyncClient.post
+        original_get = httpx.AsyncClient.get
+        request_ids = []
+
+        async def interrupted_post(client, path, *, json):
+            request_ids.append(json["request_id"])
+            if len(request_ids) == 1:
+                await original_post(client, path, json=json)
+                raise httpx.ReadError("LAN interrupted after commit")
+            raise httpx.ConnectError("LAN interrupted")
+
+        async def interrupted_lookup(client, path, **kwargs):
+            if path.startswith("requests/"):
+                raise httpx.ConnectError("LAN interrupted")
+            return await original_get(client, path, **kwargs)
+
+        button = self.sender.buttons[LOCATIONS[0]]
+        with patch.object(httpx.AsyncClient, "post", interrupted_post), patch.object(
+            httpx.AsyncClient, "get", interrupted_lookup,
+        ):
+            self.click(button)
+            self.qt_wait(lambda: "결과 확인 필요" in button.text(), "Uncertain state missing")
+            self.assertIn("직접 연락", self.sender.message.text())
+            self.sender.close()
+        self.assertEqual(len(set(request_ids)), 1)
+        committed = self.store.calls()[0]
+        self.service.acknowledge(committed["call_id"])
+        with patch.object(httpx.AsyncClient, "post", side_effect=AssertionError("Unexpected POST")) as post:
+            sender = self.make_sender()
+            self.assertIn(request_ids[0], sender.requests)
+            self.qt_wait(lambda: sender.connected and not sender.requests, "Restart lookup did not resolve")
+            post.assert_not_called()
+        self.assertEqual(sender.calls[committed["call_id"]]["status"], "acknowledged")
+        self.assertEqual(len(self.store.calls()), 1)
+
+    def test_expired_unknown_request_is_not_automatically_sent(self):
+        with patch.object(httpx.AsyncClient, "post", side_effect=httpx.ReadError("no response")) as post:
+            with patch("sender_client.monotonic", side_effect=[0, 0, 31]):
+                self.click(self.sender.buttons[LOCATIONS[0]])
+                self.qt_wait(lambda: "결과 확인 필요" in self.sender.buttons[LOCATIONS[0]].text(),
+                             "Unresolved request was not shown")
+            self.assertEqual(post.call_count, 1)
+            self.sender.close()
+            sender = self.make_sender()
+            self.qt_wait(lambda: sender.connected, "Sender failed to reconnect")
+            self.assertEqual(post.call_count, 1)
+            self.click(sender.buttons[LOCATIONS[0]])
+            self.qt_wait(lambda: "결과 확인 필요" in sender.buttons[LOCATIONS[0]].text(),
+                         "Manual resend did not return to the unresolved state")
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+        self.assertEqual(self.store.calls(), [])
+        self.assertEqual(len(sender.requests), 1)
+
+    def test_receiver_restart_restores_only_pending_popup_without_beep(self):
+        from clinic_call import ReceiverWindow
+
+        for location in LOCATIONS[:3]:
+            self.click(self.sender.buttons[location])
+        self.qt_wait(lambda: len(self.receiver.pending) == 3 and not self.sender.requests,
+                     "Calls were not saved and confirmed by the API")
+        first, second, remaining = self.receiver.pending
+        self.service.acknowledge(first["call_id"])
+        self.service.cancel("nurse", second["call_id"], str(uuid4()))
+        self.receiver.close()
+        self.qt_wait(lambda: not self.sender.connected, "Sender still connected after shutdown")
+        self.assertIn("직접 연락", self.sender.connection.text())
+        self.assertTrue(all(not button.isEnabled() for button in self.sender.buttons.values()))
+
+        devices = {"nurse": hashlib.sha256(self.owner_token.encode()).hexdigest()}
+        service = CallService(CallStore(self.store_path), devices)
+        receiver = ReceiverWindow(service, "127.0.0.1", self.port, str(self.cert), str(self.key))
+        self.addCleanup(receiver.close)
+        with patch.object(QApplication, "beep") as beep:
+            receiver.show()
+            receiver.start()
+            self.qt_wait(receiver.popup.isVisible, "Receiver restart did not restore popup")
+            self.qt_wait(lambda: self.sender.connected, "Sender did not reconnect after Receiver restart")
+            beep.assert_not_called()
+        self.assertEqual([call["call_id"] for call in receiver.pending], [remaining["call_id"]])
+        self.assertIn("복원", receiver.popup.message.text())
+
+    def test_event_disconnect_recovers_state_from_rest(self):
+        self.click(self.sender.buttons[LOCATIONS[0]])
+        self.qt_wait(lambda: bool(self.receiver.pending) and not self.sender.requests, "Call missing")
+        call_id = self.receiver.pending[0]["call_id"]
+        with self.service._subscriber_lock:
+            queue, loop = next(iter(self.service._subscribers.items()))
+            # Change the database without publishing an event, then close only WSS.
+            self.store.acknowledge(call_id)
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+        self.qt_wait(lambda: self.sender.connected and self.sender.calls.get(call_id, {}).get(
+            "status") == "acknowledged", "REST resync did not recover missed acknowledgement")
+        self.assertTrue(self.receiver.server.started)
+
+    def test_heartbeat_loss_blocks_new_calls_within_fifteen_seconds(self):
+        async def silent_after_handshake(websocket, queue):
+            await websocket.send_json({"type": "heartbeat"})
+            await asyncio.Future()
+
+        self.sender.close()
+        with patch.object(self.service, "_send_events", silent_after_handshake):
+            sender = self.make_sender()
+            try:
+                self.qt_wait(lambda: sender.connected, "Sender handshake did not complete")
+                self.qt_wait(lambda: not sender.connected, "Heartbeat loss did not go offline",
+                             timeout=15)
+                self.assertIn("직접 연락", sender.connection.text())
+                self.assertTrue(all(not button.isEnabled() for button in sender.buttons.values()))
+            finally:
+                sender.close()
+
+    def test_full_database_during_confirmation_preserves_pending_popup(self):
+        self.click(self.sender.buttons[LOCATIONS[0]])
+        self.qt_wait(lambda: bool(self.receiver.pending) and not self.sender.requests, "Call missing")
+        call_id = self.receiver.pending[0]["call_id"]
+        error = sqlite3.OperationalError("database or disk is full")
+        error.sqlite_errorcode = sqlite3.SQLITE_FULL
+        error.sqlite_errorname = "SQLITE_FULL"
+        with patch.object(self.store, "acknowledge", side_effect=error):
+            self.click(self.receiver.popup.confirm)
+            self.qt_wait(lambda: "저장할 수 없습니다" in self.receiver.popup.message.text(),
+                         "Confirmation error not visible")
+        self.assertTrue(self.receiver.popup.isVisible())
+        self.assertFalse(self.service.ready.is_set())
+        self.assertIn("수신할 수 없습니다", self.receiver.state.text())
+        self.assertEqual(self.store.get(call_id)["status"], "pending")
+        self.qt_wait(lambda: not self.sender.connected, "Sender did not detect the unavailable Receiver")
+        self.assertEqual(self.sender.calls[call_id]["status"], "pending")
+
+    def test_corrupt_database_is_preserved(self):
+        corrupt_path = self.store_path.with_name("corrupt.db")
+        content = b"damaged database content"
+        corrupt_path.write_bytes(content)
+        with self.assertRaises(sqlite3.DatabaseError):
+            CallStore(corrupt_path)
+        self.assertEqual(corrupt_path.read_bytes(), content)
 
 
 @unittest.skipUnless(sys.platform == "win32", "Device token storage uses Windows DPAPI")

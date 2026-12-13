@@ -3,14 +3,22 @@
 import asyncio
 import json
 import random
+import sqlite3
 import ssl
 from threading import Thread
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
 from PySide6.QtCore import QObject, Signal
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
+
+from pending_requests import PendingRequests
+
+DIRECT_CONTACT = "직접 연락해 주세요."
+UNKNOWN = f"처리 결과를 확인할 수 없습니다. {DIRECT_CONTACT}"
+OFFLINE = f"연결되지 않았습니다. {DIRECT_CONTACT}"
 
 
 class SenderClient(QObject):
@@ -20,7 +28,7 @@ class SenderClient(QObject):
     cancelled = Signal(str, dict)
     failed = Signal(str, str, bool)
 
-    def __init__(self, base_url, ca_file, token):
+    def __init__(self, base_url, ca_file, token, *, pending_path=None):
         super().__init__()
         url = urlsplit(base_url)
         if (
@@ -36,6 +44,8 @@ class SenderClient(QObject):
         self.loop = None
         self.main_task = None
         self.commands = set()
+        self.active_requests = set()
+        self.pending = PendingRequests(pending_path)
         self.calls = {}
         self.online = None
 
@@ -69,9 +79,12 @@ class SenderClient(QObject):
         async with httpx.AsyncClient(
             base_url=self.base_url, verify=self.tls, headers=self.headers,
             timeout=httpx.Timeout(3, connect=2), trust_env=False,
+            # A Receiver restart can leave an idle Windows TLS socket in the pool.
+            limits=httpx.Limits(max_keepalive_connections=0),
         ) as http:
             self.http = http
             delay = 1
+            reconcile = asyncio.create_task(self.poll_pending())
             try:
                 while True:
                     try:
@@ -85,10 +98,11 @@ class SenderClient(QObject):
                             self.calls = {}
                             await self.fetch_snapshot(http)
                             self.snapshot.emit(list(self.calls.values()))
+                            await self.resolve_pending()
                             self.set_online(True)
                             delay = 1
                             while True:
-                                raw = await asyncio.wait_for(events.recv(), timeout=16)
+                                raw = await asyncio.wait_for(events.recv(), timeout=13)
                                 message = json.loads(raw)
                                 call = message.get("call")
                                 if call is not None and self.merge(self.calls, call):
@@ -99,9 +113,10 @@ class SenderClient(QObject):
                         delay = min(15, delay * 2)
             finally:
                 self.set_online(False)
+                reconcile.cancel()
                 for task in self.commands:
                     task.cancel()
-                await asyncio.gather(*self.commands, return_exceptions=True)
+                await asyncio.gather(reconcile, *self.commands, return_exceptions=True)
 
     @staticmethod
     def merge(calls, call):
@@ -119,11 +134,54 @@ class SenderClient(QObject):
         return True
 
     async def fetch_snapshot(self, http):
-        for query in ("status=pending", "limit=50"):
+        for query in ("limit=50", "status=pending"):
             response = await http.get(f"calls?{query}")
             response.raise_for_status()
             for call in response.json():
                 self.merge(self.calls, call)
+
+    async def poll_pending(self):
+        while True:
+            await asyncio.sleep(5)
+            if self.online:
+                await self.resolve_pending()
+
+    async def resolve_pending(self):
+        await asyncio.gather(*(
+            self.lookup(request_id)
+            for request_id in self.pending.entries.keys() - self.active_requests
+        ))
+
+    async def lookup(self, request_id, *, during_send=False):
+        try:
+            async with asyncio.timeout(5):
+                response = await self.http.get(f"requests/{request_id}")
+            call = response.json() if response.is_success else None
+        except (httpx.RequestError, TimeoutError, ValueError):
+            return False
+        if request_id not in self.pending.entries or (
+            not during_send and request_id in self.active_requests
+        ):
+            return False
+        if call is not None:
+            self.complete_create(request_id, call)
+            return True
+        return False
+
+    def forget(self, request_id):
+        try:
+            self.pending.remove(request_id)
+        except (OSError, sqlite3.Error):
+            self.failed.emit(request_id, f"로컬 요청 기록을 정리할 수 없습니다. {DIRECT_CONTACT}", True)
+            return False
+        return True
+
+    def complete_create(self, request_id, call):
+        self.merge(self.calls, call)
+        if self.forget(request_id):
+            self.created.emit(request_id, self.calls.get(call["call_id"], call))
+        else:
+            self.snapshot.emit(list(self.calls.values()))
 
     def create(self, request_id, location):
         self.submit(request_id, "calls", {"request_id": request_id, "location": location})
@@ -138,33 +196,60 @@ class SenderClient(QObject):
         self.loop.call_soon_threadsafe(self.enqueue, operation_id, path, payload)
 
     def enqueue(self, operation_id, path, payload):
+        creating = path == "calls"
+        previous = creating and operation_id in self.pending.entries
         if not self.online:
-            self.failed.emit(operation_id, "연결되지 않았습니다. 직접 연락해 주세요.", False)
+            self.failed.emit(operation_id, OFFLINE, previous)
             return
-        task = self.loop.create_task(self.send(operation_id, path, payload))
+        if creating:
+            if operation_id in self.active_requests:
+                return
+            if not previous:
+                try:
+                    self.pending.add(operation_id, payload["location"])
+                except (OSError, sqlite3.Error):
+                    self.failed.emit(operation_id, f"로컬 요청을 저장할 수 없습니다. {DIRECT_CONTACT}", False)
+                    return
+            self.active_requests.add(operation_id)
+        task = self.loop.create_task(self.send(operation_id, path, payload, previous))
         self.commands.add(task)
         task.add_done_callback(self.commands.discard)
+        if creating:
+            task.add_done_callback(lambda _: self.active_requests.discard(operation_id))
 
-    async def send(self, operation_id, path, payload):
+    async def send(self, operation_id, path, payload, uncertain=False):
         creating = path == "calls"
-        uncertain = False
-        for attempt in range(2):
+        deadline = monotonic() + 30
+        retry_delays = (0,) if uncertain else (0, 1, 2)
+        for delay in retry_delays:
+            if delay:
+                await asyncio.sleep(delay)
+            if monotonic() >= deadline or (delay and not self.online):
+                break
             try:
-                response = await self.http.post(path, json=payload)
+                async with asyncio.timeout(5):
+                    response = await self.http.post(path, json=payload)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
                 break
-            except httpx.RequestError:
+            except (httpx.RequestError, TimeoutError):
                 uncertain = True
-                if attempt == 0:
-                    await asyncio.sleep(1)
                 continue
 
             if response.is_success:
-                signal = self.created if creating else self.cancelled
-                call = response.json()
-                self.merge(self.calls, call)
-                signal.emit(operation_id, self.calls.get(call["call_id"], call))
+                try:
+                    call = response.json()
+                except ValueError:
+                    uncertain = True
+                    break
+                if creating:
+                    self.complete_create(operation_id, call)
+                else:
+                    self.merge(self.calls, call)
+                    self.cancelled.emit(operation_id, self.calls.get(call["call_id"], call))
                 return
+            if response.status_code >= 500 and response.status_code != 503:
+                uncertain = True
+                break
             if not uncertain:
                 message = {
                     401: "장치 인증에 실패했습니다.",
@@ -173,22 +258,12 @@ class SenderClient(QObject):
                     429: "요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.",
                     503: "수신 앱이 준비되지 않았습니다. 직접 연락해 주세요.",
                 }.get(response.status_code, "요청이 거절되었습니다.")
-                self.failed.emit(operation_id, message, False)
+                if not creating or self.forget(operation_id):
+                    self.failed.emit(operation_id, message, False)
                 return
             break
 
-        if uncertain and creating:
-            try:
-                response = await self.http.get(f"requests/{operation_id}")
-                if response.is_success:
-                    call = response.json()
-                    self.merge(self.calls, call)
-                    self.created.emit(operation_id, self.calls.get(call["call_id"], call))
-                    return
-            except httpx.RequestError:
-                pass
-        message = (
-            "처리 결과를 확인할 수 없습니다. 직접 연락해 주세요."
-            if uncertain else "연결되지 않았습니다. 직접 연락해 주세요."
-        )
-        self.failed.emit(operation_id, message, uncertain)
+        if uncertain and creating and await self.lookup(operation_id, during_send=True):
+            return
+        if uncertain or not creating or self.forget(operation_id):
+            self.failed.emit(operation_id, UNKNOWN if uncertain else OFFLINE, uncertain)

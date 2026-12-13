@@ -77,6 +77,7 @@ class CallService:
         self.store = store
         self.ready = Event()
         self.on_event = on_event
+        self.on_database_failure = None
         self._rate_lock = Lock()
         self._rate = {}
         self._mutation_lock = Lock()
@@ -126,11 +127,26 @@ class CallService:
 
     def acknowledge(self, call_id):
         with self._mutation_lock:
-            previous = self.store.get(call_id)
-            call = self.store.acknowledge(call_id)
+            try:
+                previous = self.store.get(call_id)
+                call = self.store.acknowledge(call_id)
+            except sqlite3.Error as error:
+                self.database_failed(error)
+                raise
             if previous["revision"] != call["revision"]:
                 self._publish("call.acknowledged", call)
             return call
+
+    def database_failed(self, error):
+        code = getattr(error, "sqlite_errorcode", 0) & 0xff
+        LOG.error("Receiver SQLite operation failed (%s)", getattr(error, "sqlite_errorname", "unknown"))
+        if code in (
+            sqlite3.SQLITE_FULL, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB,
+            sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN,
+        ):
+            self.ready.clear()
+            if self.on_database_failure is not None:
+                self.on_database_failure()
 
     def cancel(self, device_id, call_id, operation_id):
         with self._mutation_lock:
@@ -236,7 +252,7 @@ class CallService:
 
         @app.exception_handler(sqlite3.Error)
         async def database_unavailable(request, error):
-            LOG.error("Receiver SQLite operation failed")
+            self.database_failed(error)
             return error_response(CallError(503, "database_unavailable"))
 
         @app.get(API_PREFIX + "/health")

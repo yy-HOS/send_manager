@@ -1,11 +1,13 @@
 """Run the Clinic Call sender or receiver on Windows."""
 
 import argparse
+import os
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from threading import Thread
 from uuid import uuid4
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -31,11 +34,12 @@ from device_config import load_device_hashes, load_token
 from prototype import CONFIRMED, LOCATIONS as LOCATION_LABELS, SENDING, WAITING
 from prototype import Call as PopupCall
 from prototype import Receiver as CallPopup
-from sender_client import SenderClient
+from sender_client import DIRECT_CONTACT, UNKNOWN, SenderClient
 
 LABELS = dict(zip(LOCATIONS, LOCATION_LABELS, strict=True))
 STATUS = {"pending": WAITING, "acknowledged": CONFIRMED, "cancelled": "호출 취소됨"}
 SEOUL = timezone(timedelta(hours=9))
+UNKNOWN_STATUS = "전송 결과 확인 필요"
 
 
 def local_time(call):
@@ -64,7 +68,10 @@ class SenderWindow(QWidget):
         self.client = client
         self.connected = False
         self.calls = {}
-        self.requests = {}
+        self.requests = {
+            request_id: (location, UNKNOWN_STATUS)
+            for request_id, location in client.pending.entries.items()
+        }
         self.cancellations = {}
         self.setWindowTitle("1원장 호출")
         self.resize(420, 360)
@@ -77,6 +84,8 @@ class SenderWindow(QWidget):
         heading.addWidget(self.connection)
         self.message = QLabel()
         self.message.setWordWrap(True)
+        if self.requests:
+            self.message.setText(UNKNOWN)
         self.history = QListWidget()
         self.history.currentItemChanged.connect(self.refresh_cancel_button)
         self.cancel_button = QPushButton("선택한 호출 취소")
@@ -138,7 +147,10 @@ class SenderWindow(QWidget):
     def send(self, location):
         if not self.buttons[location].isEnabled():
             return
-        request_id = str(uuid4())
+        request_id = next(
+            (key for key, (place, _) in self.requests.items() if place == location),
+            None,
+        ) or str(uuid4())
         self.requests[request_id] = (location, SENDING)
         self.message.clear()
         self.refresh_buttons()
@@ -146,8 +158,12 @@ class SenderWindow(QWidget):
 
     @Slot(str, dict)
     def created(self, request_id, call):
-        self.requests.pop(request_id, None)
+        resolved = self.requests.pop(request_id, None)
         self.apply_call(call)
+        if resolved and resolved[1] == UNKNOWN_STATUS and not any(
+            status == UNKNOWN_STATUS for _, status in self.requests.values()
+        ):
+            self.message.clear()
         self.refresh()
 
     def selected_call(self):
@@ -178,10 +194,10 @@ class SenderWindow(QWidget):
         if operation_id in self.requests:
             location, _ = self.requests[operation_id]
             if uncertain:
-                self.requests[operation_id] = (location, "전송 결과 확인 필요")
+                self.requests[operation_id] = (location, UNKNOWN_STATUS)
             else:
                 del self.requests[operation_id]
-            status = "전송 결과 확인 필요" if uncertain else "전송 실패"
+            status = UNKNOWN_STATUS if uncertain else "전송 실패"
             self.message.setText(f"{LABELS[location]} {status}. {message}")
         elif operation_id in self.cancellations:
             self.cancellations.pop(operation_id)
@@ -198,12 +214,17 @@ class SenderWindow(QWidget):
             label = LABELS[location]
             if location in requests:
                 label += f"\n{requests[location]}"
+                if requests[location] == UNKNOWN_STATUS:
+                    label += "\n같은 요청 다시 보내기"
             elif location in pending:
                 elapsed = max(0, int((now - local_time(pending[location])).total_seconds()))
                 minutes, seconds = divmod(elapsed, 60)
                 label += f"\n{WAITING} · {minutes:02}:{seconds:02}"
             button.setText(label)
-            button.setEnabled(self.connected and location not in requests and location not in pending)
+            button.setEnabled(self.connected and (
+                requests.get(location) == UNKNOWN_STATUS
+                or (location not in requests and location not in pending)
+            ))
 
     @Slot()
     def refresh_cancel_button(self):
@@ -234,6 +255,7 @@ class ReceiverSignals(QObject):
     initial = Signal(list)
     event = Signal(dict)
     server_failed = Signal()
+    database_failed = Signal()
     ack_finished = Signal(str, object, bool)
 
 
@@ -259,8 +281,10 @@ class ReceiverWindow(QWidget):
         self.signals.initial.connect(self.restored_calls)
         self.signals.event.connect(self.state_changed)
         self.signals.server_failed.connect(self.server_failed)
+        self.signals.database_failed.connect(self.database_failed)
         self.signals.ack_finished.connect(self.ack_finished)
         self.service.on_event = self.signals.event.emit
+        self.service.on_database_failure = self.signals.database_failed.emit
 
         self.setWindowTitle("간호실 호출 · 수신")
         self.resize(380, 280)
@@ -292,7 +316,7 @@ class ReceiverWindow(QWidget):
             calls = self.service.store.calls()
             calls.extend(self.service.store.calls(pending=True))
         except sqlite3.Error:
-            self.signals.server_failed.emit()
+            self.signals.database_failed.emit()
         else:
             self.signals.initial.emit(calls)
 
@@ -320,6 +344,11 @@ class ReceiverWindow(QWidget):
     def server_failed(self):
         self.startup_check.stop()
         self.state.setText("수신을 시작할 수 없습니다. 저장 경로와 통신 설정을 확인해 주세요.")
+
+    @Slot()
+    def database_failed(self):
+        self.startup_check.stop()
+        self.state.setText(f"저장소 오류로 수신할 수 없습니다. {DIRECT_CONTACT}")
 
     @Slot()
     def check_server_started(self):
@@ -425,19 +454,33 @@ def main(argv=None):
     receiver.add_argument("--device-hashes", type=Path, required=True)
     receiver.add_argument("--db", type=Path, required=True)
     args = parser.parse_args(argv)
+    app = QApplication([sys.argv[0]])
     try:
         if args.role == "sender":
             token = load_token(args.token_file)
         else:
             service = CallService(CallStore(args.db), load_device_hashes(args.device_hashes))
-    except (OSError, ValueError, sqlite3.Error) as error:
+    except sqlite3.Error as error:
+        QMessageBox.critical(
+            None, "Clinic Call 수신 불가",
+            f"호출 저장소를 열 수 없습니다. {DIRECT_CONTACT}\n({type(error).__name__})",
+        )
+        return 2
+    except (OSError, ValueError) as error:
         parser.exit(2, f"실행 설정을 불러올 수 없습니다 ({type(error).__name__}).\n")
 
-    app = QApplication([sys.argv[0]])
     if args.role == "sender":
         try:
-            client = SenderClient(args.url, args.ca, token)
-        except (OSError, ValueError) as error:
+            identity = sha256(f"{args.url.rstrip('/')}\0{token}".encode()).hexdigest()
+            pending_path = Path(os.environ["LOCALAPPDATA"]) / "ClinicCall" / "sender" / f"{identity}.db"
+            client = SenderClient(args.url, args.ca, token, pending_path=pending_path)
+        except (OSError, sqlite3.Error) as error:
+            QMessageBox.critical(
+                None, "Clinic Call 송신 불가",
+                f"로컬 요청 기록 또는 인증서 파일을 열 수 없습니다. {DIRECT_CONTACT}\n({type(error).__name__})",
+            )
+            return 2
+        except ValueError as error:
             parser.exit(2, f"송신 통신 설정을 불러올 수 없습니다 ({type(error).__name__}).\n")
         window = SenderWindow(client)
     else:
