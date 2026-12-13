@@ -167,6 +167,14 @@ Test-NetConnection $receiverAddress -Port 8765
 .\ClinicCall-Sender.exe --url "https://${receiverAddress}:8765" --ca 'C:\ClinicCallData\ca.pem' --token-file 'C:\ClinicCallData\token.dpapi'
 ```
 
+### 두 PC에서 연결이 안 될 때 확인할 순서
+
+1. **수신 PC에서 Receiver 상태를 확인한다.** 실행 창과 콘솔을 열어 두고 수신 준비 상태를 확인한다. 시작 오류가 있으면 `--host`가 수신 PC의 현재 LAN IPv4인지, `--port`가 `8765`인지, 인증서·키·`devices.json` 경로 및 DB 폴더 쓰기 권한이 맞는지 확인한다. 콘솔에 포트 사용 중 오류가 있으면 Receiver가 이미 실행 중인지 확인한다.
+2. **송신 PC에서 TCP 포트에 도달하는지 확인한다.** 위 3단계의 `Test-NetConnection $receiverAddress -Port 8765`를 실행한다. `TcpTestSucceeded`가 `False`이면 두 PC의 네트워크 연결과 수신 PC의 현재 IP를 확인한다. DNS 이름으로 실패하면 같은 명령에 수신 PC의 LAN IP를 넣어 이름 해석 문제인지 확인한다. IP로도 실패하면 Receiver의 바인딩 주소와 수신 PC 방화벽에서 송신 PC의 TCP `8765` 접근이 허용되어 있는지 확인한다.
+3. **TCP가 통과하면 인증서를 확인한다.** Sender URL의 IP 또는 DNS 이름이 `receiver.pem`의 SAN과 일치하는지, Sender의 `ca.pem`이 해당 인증서에 서명한 CA의 공개 인증서인지, 인증서 유효 기간과 두 PC의 날짜·시간이 맞는지 확인한다. 시험용 IP가 바뀌었다면 위 절차로 새 인증서를 발급하고 두 PC의 파일과 Sender URL을 함께 갱신한다.
+4. **장치 인증과 앱 상태를 확인한다.** Sender를 `token.dpapi`를 생성한 PC와 Windows 계정으로 실행하고, Receiver에 같은 생성 작업에서 나온 `devices.json`이 배치됐는지 확인한다. 파일을 교체했다면 Receiver를 다시 실행한 뒤 Sender 연결 상태를 확인한다. TCP가 통과해도 계속 연결되지 않으면 두 앱의 콘솔에서 TLS, 장치 인증, 저장소 오류 중 어느 단계에서 실패했는지 확인한다.
+5. **연결을 확인하고 결과를 기록한다.** 두 앱이 준비되면 시험 호출 한 건과 확인 회신을 확인한다. 해결되지 않으면 마지막으로 통과한 단계, 오류 문구, 발생 시각을 아래 양식에 기록한다. 진료 중 호출은 구두나 전화로 전달한다.
+
 ### 자체 시험 결과 기록 양식
 
 시험 회차마다 이 양식을 복사해 사용한다. 결과는 `통과 / 실패 / 미실행 / 해당 없음` 중 하나로 적고, 미실행 또는 해당 없음의 사유를 남긴다. 시험 호출과 증빙에는 환자 정보나 장치 토큰을 넣지 않는다.
