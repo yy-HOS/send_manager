@@ -122,9 +122,23 @@ subjectAltName=IP:$receiverIp
 
 `receiver.pem: OK`가 나오면 출력된 폴더에서 `receiver.pem`과 `receiver.key`를 수신 PC의 `C:\ClinicCallData`에 복사한다. 송신 PC에는 `ca.pem`만 같은 경로에 복사한다. CA 개인 키 `ca.key`는 생성한 PC에 보관하고, 시험 중 수신 PC의 IP가 바뀌면 새 IP로 인증서를 다시 생성한다. [OpenSSL 인증서 서명](https://docs.openssl.org/3.5/man1/openssl-x509/), [OpenSSL SAN 설정](https://docs.openssl.org/3.5/man5/x509v3_config/)
 
+### 두 PC에 복사할 파일
+
+두 PC에 `C:\ClinicCallData` 폴더를 먼저 만든다. S04 배포 폴더의 출처는 빌드 PC의 `%LOCALAPPDATA%\ClinicCall\s04\package\dist`다.
+
+| 대상 PC | 복사할 항목 | 출처 | 대상 경로 |
+|---|---|---|---|
+| 송신 PC | `ClinicCall-Sender` 폴더 전체 | S04 배포 폴더 | 원하는 설치 위치 아래 `ClinicCall-Sender\` |
+| 송신 PC | `ca.pem` | 시험용 인증서 생성 명령이 출력한 폴더 | `C:\ClinicCallData\ca.pem` |
+| 수신 PC | `ClinicCall-Receiver` 폴더 전체 | S04 배포 폴더 | 원하는 설치 위치 아래 `ClinicCall-Receiver\` |
+| 수신 PC | `receiver.pem`, `receiver.key` | 시험용 인증서 생성 명령이 출력한 폴더 | `C:\ClinicCallData\` |
+| 수신 PC | `devices.json` | 아래 1단계 실행 후 송신 PC의 `C:\ClinicCallData\devices.json` | `C:\ClinicCallData\devices.json` |
+
+`token.dpapi`는 송신 PC에서 실제 앱을 실행할 Windows 계정으로 생성해 그 PC에 둔다. `calls.db`는 수신 PC의 새 시험에서 Receiver를 실행할 때 지정된 경로에 생성된다. `ca.key`, `ca.srl`, `receiver.csr`, `receiver.ext`는 인증서를 생성한 PC에 둔다.
+
 ### 두 PC에서 실행할 PowerShell 명령
 
-S04의 `ClinicCall-Sender` 폴더는 송신 PC에, `ClinicCall-Receiver` 폴더는 수신 PC에 통째로 복사한다. 각 명령은 해당 실행 파일이 있는 폴더에서 실행한다. 아래 예시는 두 PC의 설정 저장 경로로 `C:\ClinicCallData`를 사용한다. 폴더를 미리 만들고 수신 PC에는 서버 인증서 `receiver.pem`과 개인 키 `receiver.key`를, 송신 PC에는 신뢰할 CA 파일 `ca.pem`을 배치한다.
+각 명령은 해당 실행 파일이 있는 폴더에서 실행한다.
 
 **1. 송신 PC에서 장치 설정 생성**
 
