@@ -79,6 +79,49 @@ v1.1 §12의 5~6단계. S04 패키지와 검증 기록을 사용한다. §11의 
 - [ ] **장애·장시간 시험** — 진료에 영향이 없는 시간이나 별도 시험 환경을 정해 LAN 분리·복구, 디스크 부족, 8시간 운영 및 시험 호출 500회(TC-20)를 검증한다.
 - [ ] **시험 마무리** — 시험한 버전, 발견한 문제와 재시험 조건을 기록한다. 운영에 사용할 경우 대체 연락 방법과 백업·업데이트·롤백 절차를 확인한다.
 
+### 두 PC 시험용 TLS 인증서 만들기
+
+OpenSSL 3.x가 설치된 Windows PC 한 대에서 PowerShell로 한 번 실행한다. `$receiverIp`를 수신 PC의 실제 LAN IPv4 주소로 바꾼다. 예시는 서버 인증서의 유효 기간을 7일로 설정하며, 송신 PC에서도 이 IP로 접속한다.
+
+```powershell
+$receiverIp = '192.168.1.20'
+$tlsDir = Join-Path $env:LOCALAPPDATA ("ClinicCall\s05\tls-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $tlsDir -ErrorAction Stop | Out-Null
+$openssl = (Get-Command openssl -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+
+Push-Location $tlsDir
+try {
+    & $openssl req -x509 -newkey rsa:2048 -noenc -sha256 -days 30 `
+        -subj '/CN=Clinic Call S05 Test CA' -keyout ca.key -out ca.pem `
+        -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' `
+        -addext 'keyUsage=critical,keyCertSign,cRLSign'
+    if ($LASTEXITCODE -ne 0) { throw 'Test CA generation failed.' }
+
+    & $openssl req -new -newkey rsa:2048 -noenc -sha256 `
+        -subj '/CN=Clinic Call S05 Receiver' -keyout receiver.key -out receiver.csr
+    if ($LASTEXITCODE -ne 0) { throw 'Receiver CSR generation failed.' }
+
+    @"
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:$receiverIp
+"@ | Set-Content -Encoding ascii receiver.ext -ErrorAction Stop
+
+    & $openssl x509 -req -in receiver.csr -CA ca.pem -CAkey ca.key `
+        -CAcreateserial -days 7 -sha256 -extfile receiver.ext -out receiver.pem
+    if ($LASTEXITCODE -ne 0) { throw 'Receiver certificate signing failed.' }
+
+    & $openssl verify -CAfile ca.pem -purpose sslserver -verify_ip $receiverIp receiver.pem
+    if ($LASTEXITCODE -ne 0) { throw 'Receiver certificate verification failed.' }
+    Write-Output $tlsDir
+} finally {
+    Pop-Location
+}
+```
+
+`receiver.pem: OK`가 나오면 출력된 폴더에서 `receiver.pem`과 `receiver.key`를 수신 PC의 `C:\ClinicCallData`에 복사한다. 송신 PC에는 `ca.pem`만 같은 경로에 복사한다. CA 개인 키 `ca.key`는 생성한 PC에 보관하고, 시험 중 수신 PC의 IP가 바뀌면 새 IP로 인증서를 다시 생성한다. [OpenSSL 인증서 서명](https://docs.openssl.org/3.5/man1/openssl-x509/), [OpenSSL SAN 설정](https://docs.openssl.org/3.5/man5/x509v3_config/)
+
 ### 두 PC에서 실행할 PowerShell 명령
 
 S04의 `ClinicCall-Sender` 폴더는 송신 PC에, `ClinicCall-Receiver` 폴더는 수신 PC에 통째로 복사한다. 각 명령은 해당 실행 파일이 있는 폴더에서 실행한다. 아래 예시는 두 PC의 설정 저장 경로로 `C:\ClinicCallData`를 사용한다. 폴더를 미리 만들고 수신 PC에는 서버 인증서 `receiver.pem`과 개인 키 `receiver.key`를, 송신 PC에는 신뢰할 CA 파일 `ca.pem`을 배치한다.
@@ -102,10 +145,10 @@ $receiverIp = '192.168.1.20'
 
 **3. 송신 PC에서 연결 확인 후 Sender 실행**
 
-`receiver.example.test`를 송신 PC에서 접속할 수 있고 수신기 인증서의 SAN에 등록된 호스트 이름으로 바꾼다. IP로 접속하는 경우 인증서 SAN에 해당 IP가 등록되어 있어야 한다. `TcpTestSucceeded`가 `True`인지 확인한 뒤 Sender를 실행하고 앱에서 연결 상태를 확인한다.
+`192.168.1.20`을 수신기 인증서의 SAN에 등록한 실제 LAN IP로 바꾼다. DNS 이름으로 발급된 인증서를 사용하는 경우 해당 SAN과 일치하며 송신 PC에서 접속 가능한 DNS 이름을 입력한다. `TcpTestSucceeded`가 `True`인지 확인한 뒤 Sender를 실행하고 앱에서 연결 상태를 확인한다.
 
 ```powershell
-$receiverAddress = 'receiver.example.test'
+$receiverAddress = '192.168.1.20'
 Test-NetConnection $receiverAddress -Port 8765
 .\ClinicCall-Sender.exe --url "https://${receiverAddress}:8765" --ca 'C:\ClinicCallData\ca.pem' --token-file 'C:\ClinicCallData\token.dpapi'
 ```
