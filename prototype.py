@@ -12,7 +12,9 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -22,12 +24,14 @@ LOCATIONS = ("1-CARM", "2-CARM", "초음파실", "진료")
 SENDING = "전송 중"
 WAITING = "원장 확인 대기"
 CONFIRMED = "원장 확인 완료"
+NOTE_LIMIT = 80
 
 
 @dataclass
 class Call:
     location: str
     time: datetime
+    note: str = ""
     status: str = SENDING
 
 
@@ -41,6 +45,11 @@ class Receiver(QWidget):
         self.location = QLabel()
         self.location.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.location.setStyleSheet("font-size: 24px; font-weight: bold")
+        self.note = QPlainTextEdit()
+        self.note.setAccessibleName("호출 메모")
+        self.note.setReadOnly(True)
+        self.note.setFixedHeight(78)
+        self.note.hide()
         self.count = QLabel()
         self.confirm = QPushButton("확인")
         self.confirm.setMinimumHeight(36)
@@ -53,12 +62,16 @@ class Receiver(QWidget):
         layout.addLayout(heading)
         layout.addWidget(self.location, 1)
         layout.addWidget(QLabel("호출이 있습니다", alignment=Qt.AlignmentFlag.AlignCenter))
+        layout.addWidget(self.note)
         layout.addWidget(self.confirm)
         layout.addWidget(self.count)
 
     def show_call(self, call, count):
         self.time.setText(call.time.strftime("%H:%M:%S"))
         self.location.setText(call.location)
+        self.note.setPlainText(call.note)
+        self.note.setVisible(bool(call.note))
+        self.setFixedSize(320, 284 if call.note else 200)
         self.count.setText(f"미확인 호출 {count}건")
         self.show()
         area = QApplication.primaryScreen().availableGeometry()
@@ -73,8 +86,8 @@ class Sender(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("1원장 호출 · 로컬 시연")
-        self.resize(420, 360)
-        self.setMinimumSize(360, 320)
+        self.resize(420, 410)
+        self.setMinimumSize(360, 370)
         self.recent = []
         self.active = {}
         self.outbox = []
@@ -97,6 +110,11 @@ class Sender(QWidget):
             grid.addWidget(button, index // 2, index % 2)
             self.buttons[location] = button
 
+        self.note = QLineEdit()
+        self.note.setMaxLength(NOTE_LIMIT)
+        self.note.setPlaceholderText(f"장소를 누르면 첨부 · 최대 {NOTE_LIMIT}자")
+        note_label = QLabel("호출 메모 (선택) · 환자 정보 입력 금지")
+        note_label.setBuddy(self.note)
         self.history = QListWidget()
         self.mute = QCheckBox("원장실 알림음 음소거")
         self.reopen = QPushButton("미확인 팝업 보기")
@@ -108,6 +126,8 @@ class Sender(QWidget):
 
         layout = QVBoxLayout(self)
         layout.addLayout(heading)
+        layout.addWidget(note_label)
+        layout.addWidget(self.note)
         layout.addLayout(grid)
         layout.addWidget(QLabel("최근 호출"))
         layout.addWidget(self.history, 1)
@@ -120,7 +140,8 @@ class Sender(QWidget):
     def send(self, location):
         if location in self.active:
             return
-        call = Call(location, datetime.now())
+        call = Call(location, datetime.now(), self.note.text().strip())
+        self.note.clear()
         self.active[location] = call
         self.outbox.append(call)
         self.recent.insert(0, call)
@@ -142,6 +163,7 @@ class Sender(QWidget):
             return
         call = self.pending.pop(0)
         call.status = CONFIRMED
+        call.note = ""
         del self.active[call.location]
         self.refresh()
         self.show_pending()
@@ -150,6 +172,7 @@ class Sender(QWidget):
         if self.pending:
             self.receiver.show_call(self.pending[0], len(self.pending))
         else:
+            self.receiver.note.clear()
             self.receiver.hide()
 
     def refresh_buttons(self):

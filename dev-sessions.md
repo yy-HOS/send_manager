@@ -13,13 +13,15 @@
 
 ## 현재 상태
 
-- 다음 세션: S01 화면 프로토타입. 이 채팅에서 시작 확인을 받았으며, 로컬 시연 창에서 버튼·팝업·상태 표현의 사용자 승인 대기.
+- 다음 세션: S01 화면 프로토타입. 선택 메모 추가 개발을 이 채팅에서 확인받았다. 로컬 시연에서 버튼·팝업·상태 표현과 메모 동작의 사용자 승인 대기.
 - 완료 세션: S00 로컬 착수 준비.
 - 마지막 작업 커밋: `git log -1 --oneline -- dev-sessions.md`로 확인.
 - 변경 파일·결정·가정: FR-01~04·11 화면 흐름을 `prototype.py`에 구현하고 `requirements.txt`에 PySide6 6.12.1을 고정했다. Python 3.12.10 가상환경에서 두 화면이 메모리 내 모의 호출을 공유한다. 주 모니터 우측 하단 팝업과 Windows 기본 알림음 1회는 시연용이다.
 - 승인·현장 대기: v1.1 §14의 병원 PC·LAN·설치 권한과 운영 기본값은 승인 대기 상태다. P1은 범위 승인 후 진행한다.
 - 검증 명령·결과: 가상환경의 `python -m pip check` 통과. QtTest 시연 흐름을 offscreen과 Windows 플랫폼에서 각각 실행해 네 장소, 중복 방지, 수신 순서, 확인 회신, 팝업 작업 영역, 알림 호출 횟수·음소거, 팝업 다시 열기, 최근 5건을 검증했다. Windows 시연 창 제목 확인. 실제 음량, EMR 포커스, 현장 DPI는 확인 대기.
 - 시연 실행: PowerShell에서 `& "$env:LOCALAPPDATA\ClinicCall\dev-venv\Scripts\python.exe" -B prototype.py`. 화면 승인 결과를 기록한 뒤 다음 세션 전환 절차를 적용한다.
+- 선택 메모: `prototype.py`와 `prd_v1.2.md`에 반영했다. 최대 80자 한 줄 입력이며, 접수된 호출에만 첨부하고 입력란을 비운다. 팝업에서만 본문을 읽을 수 있고 확인하면 지운다. Windows 및 offscreen QtTest에서 길이 제한, 공백 처리, 중복 호출 시 초안 유지, 호출별 본문 분리, 팝업 다시 열기, 확인 후 삭제 및 기존 호출 흐름을 검증했다.
+- 메모 문서 조회: PySide6 / 6.12.1 / [QLineEdit](https://doc.qt.io/qtforpython-6/PySide6/QtWidgets/QLineEdit.html), [QPlainTextEdit](https://doc.qt.io/qtforpython-6/PySide6/QtWidgets/QPlainTextEdit.html) / Qt 공식 문서에서 입력 길이 제한 및 일반 텍스트 표시 API를 확인했다.
 - 문서 조회: PySide6 / 6.12.1 / [Qt 창 속성](https://doc.qt.io/qtforpython-6/PySide6/QtCore/Qt.html), [QScreen](https://doc.qt.io/qtforpython-6/PySide6/QtGui/QScreen.html), [시그널과 슬롯](https://doc.qt.io/qtforpython-6/tutorials/basictutorial/signals_and_slots.html), [QApplication](https://doc.qt.io/qtforpython-6/PySide6/QtWidgets/QApplication.html) / Context7 연결이 없어 Qt 공식 문서에서 비활성 표시, 화면 작업 영역, 시그널 연결, 기본 알림음을 확인했다.
 
 ## S00 요구 확정 및 로컬 착수 준비
