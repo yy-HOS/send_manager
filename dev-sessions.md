@@ -79,6 +79,37 @@ v1.1 §12의 5~6단계. S04 패키지와 검증 기록을 사용한다. §11의 
 - [ ] **장애·장시간 시험** — 진료에 영향이 없는 시간이나 별도 시험 환경을 정해 LAN 분리·복구, 디스크 부족, 8시간 운영 및 시험 호출 500회(TC-20)를 검증한다.
 - [ ] **시험 마무리** — 시험한 버전, 발견한 문제와 재시험 조건을 기록한다. 운영에 사용할 경우 대체 연락 방법과 백업·업데이트·롤백 절차를 확인한다.
 
+### 두 PC에서 실행할 PowerShell 명령
+
+S04의 `ClinicCall-Sender` 폴더는 송신 PC에, `ClinicCall-Receiver` 폴더는 수신 PC에 통째로 복사한다. 각 명령은 해당 실행 파일이 있는 폴더에서 실행한다. 아래 예시는 두 PC의 설정 저장 경로로 `C:\ClinicCallData`를 사용한다. 폴더를 미리 만들고 수신 PC에는 서버 인증서 `receiver.pem`과 개인 키 `receiver.key`를, 송신 PC에는 신뢰할 CA 파일 `ca.pem`을 배치한다.
+
+**1. 송신 PC에서 장치 설정 생성**
+
+Sender를 실제로 실행할 Windows 계정에서 첫 설정 시 한 번 실행한다. 생성된 `devices.json`을 수신 PC의 `C:\ClinicCallData`에 복사한다. `token.dpapi`는 생성한 송신 PC와 Windows 계정에서 사용한다.
+
+```powershell
+.\ClinicCall-Sender.exe configure-device generate-local nurse 'C:\ClinicCallData\token.dpapi' 'C:\ClinicCallData\devices.json'
+```
+
+**2. 수신 PC에서 Receiver 실행**
+
+`192.168.1.20`을 수신 PC의 실제 LAN IPv4 주소로 바꾼다. 주소는 수신 PC에서 `ipconfig`로 확인할 수 있다.
+
+```powershell
+$receiverIp = '192.168.1.20'
+.\ClinicCall-Receiver.exe --host $receiverIp --port 8765 --cert 'C:\ClinicCallData\receiver.pem' --key 'C:\ClinicCallData\receiver.key' --device-hashes 'C:\ClinicCallData\devices.json' --db 'C:\ClinicCallData\calls.db'
+```
+
+**3. 송신 PC에서 연결 확인 후 Sender 실행**
+
+`receiver.example.test`를 송신 PC에서 접속할 수 있고 수신기 인증서의 SAN에 등록된 호스트 이름으로 바꾼다. IP로 접속하는 경우 인증서 SAN에 해당 IP가 등록되어 있어야 한다. `TcpTestSucceeded`가 `True`인지 확인한 뒤 Sender를 실행하고 앱에서 연결 상태를 확인한다.
+
+```powershell
+$receiverAddress = 'receiver.example.test'
+Test-NetConnection $receiverAddress -Port 8765
+.\ClinicCall-Sender.exe --url "https://${receiverAddress}:8765" --ca 'C:\ClinicCallData\ca.pem' --token-file 'C:\ClinicCallData\token.dpapi'
+```
+
 ### 자체 시험 결과 기록 양식
 
 시험 회차마다 이 양식을 복사해 사용한다. 결과는 `통과 / 실패 / 미실행 / 해당 없음` 중 하나로 적고, 미실행 또는 해당 없음의 사유를 남긴다. 시험 호출과 증빙에는 환자 정보나 장치 토큰을 넣지 않는다.
